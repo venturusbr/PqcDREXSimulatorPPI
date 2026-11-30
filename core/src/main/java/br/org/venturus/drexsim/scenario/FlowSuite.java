@@ -284,6 +284,12 @@ public final class FlowSuite {
     expectRefused("swap without allowance", () -> swapOne(clientX)
         .executeSwap(d.tokenized("BRLA").orElseThrow().address(), d.tokenized("BRLB").orElseThrow().address(),
             walletY, reais(1)).send());
+    // Client X2 is not a client of BRLB, so minting to it would revert: refused before the approval.
+    BigInteger allowance = rt("BRLA", bcb).allowance(clientX.address(), d.swapOneStep).send();
+    expectRefused("a payment to a receiver that is not a client of BRLB",
+        () -> drex.payOneStep(clientX, "BRLA", "BRLB", clientX2.address(), reais(1)));
+    expectEquals(allowance, rt("BRLA", bcb).allowance(clientX.address(), d.swapOneStep).send(),
+        "allowance after the refused payment");
   }
 
   private void flow13SwapTwoSteps() throws Exception {

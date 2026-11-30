@@ -368,7 +368,7 @@ public final class DrexClient {
       throws Exception {
     log.accept("Swap " + Amounts.format(amount) + " " + fromSymbol + " -> " + toSymbol + " from " + payer.name());
     RealTokenizado from = realTokenizado(fromSymbol, payer);
-    checkSwap(payer, from, fromSymbol, realTokenizado(toSymbol, payer), toSymbol, amount);
+    checkSwap(payer, from, fromSymbol, realTokenizado(toSymbol, payer), toSymbol, receiver, amount);
     BigInteger allowance = from.allowance(payer.address(), deployment.swapOneStep).send();
     boolean approved = allowance.compareTo(amount) < 0;
     if (approved) {
@@ -407,11 +407,12 @@ public final class DrexClient {
 
   /**
    * Refuses, before any transaction, a swap that the contracts would refuse for a reason the payer can see:
-   * a paused token, too little balance once frozen funds are set aside, or a bank reserve without the
-   * Real Digital to move. Messages start like the contracts' own.
+   * a paused token, a payer or receiver that is not a client of its token, too little balance once frozen
+   * funds are set aside, or a bank reserve without the Real Digital to move. Messages start like the
+   * contracts' own.
    */
   private void checkSwap(Account payer, RealTokenizado from, String fromSymbol, RealTokenizado to, String toSymbol,
-      BigInteger amount) throws Exception {
+      String receiver, BigInteger amount) throws Exception {
     if (amount.signum() <= 0) {
       throw new IllegalArgumentException("The amount must be positive, not " + Amounts.format(amount));
     }
@@ -424,6 +425,14 @@ public final class DrexClient {
     }
     if (rd.paused().send()) {
       throw new IllegalStateException("Pausable: paused (Real Digital is paused)");
+    }
+    // checkAccess (CBDCAccessControl): burning needs the holder enabled in the token, minting the receiver.
+    if (!from.verifyAccount(payer.address()).send()) {
+      throw new IllegalStateException(
+          "Sender is not enabled (" + payer.name() + " is not a client of " + fromSymbol + ")");
+    }
+    if (!to.verifyAccount(receiver).send()) {
+      throw new IllegalStateException("Recipient is not enabled (" + receiver + " is not a client of " + toSymbol + ")");
     }
     BigInteger balance = from.balanceOf(payer.address()).send();
     BigInteger frozen = from.frozenBalanceOf(payer.address()).send();
