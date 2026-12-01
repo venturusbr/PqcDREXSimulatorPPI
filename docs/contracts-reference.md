@@ -207,7 +207,8 @@ There is no check that the caller is a client of `tokenSender` beyond the burn i
 - **Payer side.** The paying client's `approve` is a transaction of its own, sent before `executeSwap`. If the swap is then refused (frozen funds, a paused token, a receiver not enabled, a reserve without enough Real Digital), the approval stays mined and the allowance stays open. The contracts can't undo that, because the two calls can't be one transaction.
   - The simulator's `payOneStep` first checks the usual reasons for a refusal and sends nothing if one applies. These include a payer's bank reserve that isn't enabled in Real Digital, since the swap moves Real Digital out of it.
   - It doesn't approve again when the allowance already covers the amount.
-  - If the swap is refused anyway, it sets the allowance back to what it was. That costs one more transaction. If that fails too, the error says so, and says how much the swap contract can still burn.
+  - If the swap is refused anyway, it takes back what its approval added. That costs one more transaction. If that fails too, the error says so, and says how much more the swap contract can burn. If the swap may still be included (it was sent, but no receipt came), the approval stays, and the error says so.
+  - The allowance is changed with `increaseAllowance` and `decreaseAllowance`, by the difference, not set with `approve`. `mint` adds to the minter's allowance, so a payment minted to the payer between reading the allowance and changing it would otherwise be overwritten.
 - **Receiver side.** `mint` grants the minter allowance over the minted amount (see [RealDigital caveats](#caveats-behavior-of-this-implementation)). Every swap a client receives therefore raises that client's allowance for SwapOneStep on `tokenReceiver`. This comes from the contracts, and the simulator leaves it as is.
 
 ---
@@ -246,6 +247,7 @@ Statuses: `PENDING` → `EXECUTED` or `CANCELLED`.
   - When the payer cancels, what proposing that payment added to the allowance is withdrawn, down to what the other pending payments still need. That costs one more transaction.
     - The rest stays, because it may be the payer's own approval or what SwapTwoSteps got when it minted to the payer.
     - The simulator keeps what each proposal added only while it runs. A payment proposed before a restart, or by another process, leaves its allowance in place when cancelled.
+    - When the other pending payments still need part of it, that part is handed on to them, newest first. Cancelling them later takes it back.
   - When the receiver cancels, the payer's allowance stays: only the payer can change it.
 
 ---

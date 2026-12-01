@@ -425,8 +425,9 @@ final class SimulatorService implements AutoCloseable {
     List<String> hashes = new ArrayList<>();
     Account signer = null;
     String proposal = null;
+    Chain chain = null;
     try {
-      Chain chain = chainFor(node);
+      chain = chainFor(node);
       DrexClient drex = new DrexClient(chain, deployment, null);
       switch (op) {
         case "str-mint" -> {
@@ -492,7 +493,14 @@ final class SimulatorService implements AutoCloseable {
             }
             throw e;
           }
-          deployment.save(dataDir);
+          try {
+            deployment.save(dataDir);
+          } catch (java.io.IOException notSaved) {
+            // The token is deployed and set up: the result says so, with its transactions.
+            throw new PartlyDone(String.format("Real Tokenizado %s was deployed and set up, but saving %s failed: %s. "
+                + "Until it is saved, this simulator does not know the token after a restart", required(p, "symbol"),
+                dataDir.resolve("deployment.json"), notSaved.getMessage()), receipts, notSaved);
+          }
           receipts.forEach(r -> hashes.add(r.getTransactionHash()));
         }
         case "onboard-client" -> {
@@ -551,8 +559,16 @@ final class SimulatorService implements AutoCloseable {
           proposal);
     } catch (Exception e) {
       if (e instanceof PartlyDone partly) {
-        // Some of its transactions were mined: show them, and let every browser refresh what they changed.
+        // Some of its transactions were mined: show them, and let every browser refresh what they changed,
+        // once the primary node, which the balances are read from, has caught up.
         partly.receipts().forEach(r -> hashes.add(r.getTransactionHash()));
+        try {
+          if (chain != null) {
+            awaitPrimary(chain.blockNumber());
+          }
+        } catch (Exception notCaughtUp) {
+          // The browsers refresh anyway; a later event shows what they miss now.
+        }
         events.send("balances-changed", Map.of("operation", op));
       }
       StringBuilder message = new StringBuilder(withNames(rootMessage(e)));
@@ -600,16 +616,18 @@ final class SimulatorService implements AutoCloseable {
     }
     DrexClient drex = new DrexClient(chain, deployment, null);
     long now = drex.blockTime();
+    // Accept and Authorize refuse a proposal this close to expiring: the lists offer it as expired already.
+    long closing = now + DrexClient.EXPIRY_MARGIN_SECONDS;
     List<SwapProposalView> swaps = drex.swapProposals().stream()
         .filter(p -> p.status() == DrexClient.SwapProposal.Status.PENDING)
         .map(p -> new SwapProposalView(p.id().toString(), p.sender(), name(p.sender()), p.receiver(), name(p.receiver()),
             drex.symbolAt(p.tokenSender()), drex.symbolAt(p.tokenReceiver()), p.amount(), p.status().name(),
-            p.expiresAt(), p.expiredAt(now)))
+            p.expiresAt(), p.expiredAt(closing)))
         .toList();
     List<KeyRequestView> keys = drex.keyRequests().stream()
         .map(r -> new KeyRequestView(r.id().toString(), r.cpf() == null ? null : r.cpf().toString(), r.requester(),
             name(r.requester()), r.wallet(), name(r.wallet()), r.owner(), name(r.owner()), r.expiresAt(),
-            r.expiredAt(now)))
+            r.expiredAt(closing)))
         .toList();
     return Map.of("now", now, "swaps", swaps, "keys", keys);
   }

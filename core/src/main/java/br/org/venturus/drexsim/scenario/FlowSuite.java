@@ -309,9 +309,9 @@ public final class FlowSuite {
     // of payment are refused before any approval.
     enableAccount(reserveA).disableAccount().send();
     BigInteger oneStep = rt("BRLA", bcb).allowance(clientX.address(), d.swapOneStep).send();
-    expectRefused("a two-step payment from a bank whose reserve is disabled", () ->
+    expectRefusedWith("a two-step payment from a bank whose reserve is disabled", "is not enabled in Real Digital", () ->
         drex.startTwoStepPayment(clientX, "BRLA", "BRLB", clientY.address(), reais(1)));
-    expectRefused("a one-step payment from a bank whose reserve is disabled", () ->
+    expectRefusedWith("a one-step payment from a bank whose reserve is disabled", "is not enabled in Real Digital", () ->
         drex.payOneStep(clientX, "BRLA", "BRLB", clientY.address(), reais(1)));
     expectEquals(BigInteger.ZERO, rt("BRLA", bcb).allowance(clientX.address(), d.swapTwoSteps).send(),
         "SwapTwoSteps allowance after the refused payments");
@@ -475,6 +475,20 @@ public final class FlowSuite {
   @FunctionalInterface
   private interface Call {
     void run() throws Exception;
+  }
+
+  /** Asserts the call is refused, for the reason its message names: {@code reason} is part of it. */
+  private static void expectRefusedWith(String what, String reason, Call call) {
+    try {
+      call.run();
+    } catch (Exception refused) {
+      if (refused.getMessage() == null || !refused.getMessage().contains(reason)) {
+        throw new AssertionError("expected to be refused with \"" + reason + "\": " + what + ", but got: "
+            + refused.getMessage(), refused);
+      }
+      return;
+    }
+    throw new AssertionError("expected to be refused: " + what);
   }
 
   /**

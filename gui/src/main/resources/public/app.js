@@ -684,13 +684,45 @@ async function refreshProposals() {
     state.proposals = { now: 0, swaps: [], keys: [] };
     toast(tr('common.failed', { error: err.message }));
   }
-  if (!usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) return;
-  // It may come while the user types in the form (another tab's operation): keep the focus where it was.
-  const active = document.activeElement;
-  const focused = active && $('#op-form').contains(active) ? active.name : null;
-  renderOperationForm();
-  if (focused) $('#op-form').elements[focused]?.focus();
+  redrawProposals();
 }
+
+/**
+ * Redraws the form with the lists just read, if the operation shown uses them. It may come while the user types
+ * (another tab's operation): the focus and caret stay where they were, and an input method composing text is
+ * not interrupted: the redraw waits until it ends.
+ */
+function redrawProposals() {
+  if (!usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) return;
+  if (state.composing) {
+    state.redrawWhenComposed = true;
+    return;
+  }
+  const form = $('#op-form');
+  const active = document.activeElement;
+  const focused = active && form.contains(active) ? active.name : null;
+  let caret = null;
+  try {
+    if (focused && typeof active.selectionStart === 'number') caret = [active.selectionStart, active.selectionEnd];
+  } catch { /* an input without a caret */ }
+  renderOperationForm();
+  const el = focused ? $('#op-form').elements[focused] : null;
+  if (el instanceof HTMLElement) {
+    el.focus();
+    if (caret && el.setSelectionRange) {
+      try { el.setSelectionRange(...caret); } catch { /* an input without a caret */ }
+    }
+  }
+}
+
+$('#op-form').addEventListener('compositionstart', () => { state.composing = true; });
+$('#op-form').addEventListener('compositionend', () => {
+  state.composing = false;
+  if (state.redrawWhenComposed) {
+    state.redrawWhenComposed = false;
+    redrawProposals();
+  }
+});
 
 /** Time left to act on a proposal, by the chain's clock. */
 function timeLeft(expiresAt) {
@@ -827,10 +859,10 @@ function renderOperationForm() {
         input = `<input name="${f.name}" maxlength="200" placeholder="${esc(tr('op.reason-placeholder'))}">`;
         break;
       case 'swap-proposal':
-        input = `<select name="${f.name}" required data-proposal>${swapOptionsHtml(op)}</select>`;
+        input = `<select name="${f.name}" required data-proposal data-pick>${swapOptionsHtml(op)}</select>`;
         break;
       case 'key-request':
-        input = `<select name="${f.name}" required>${keyRequestOptionsHtml()}</select>`;
+        input = `<select name="${f.name}" required data-pick>${keyRequestOptionsHtml()}</select>`;
         break;
       case 'party':
         input = `<select name="${f.name}" required data-party></select>`;
@@ -845,8 +877,18 @@ function renderOperationForm() {
     .map((n) => `<option value="${esc(n.name)}" ${n.primary ? 'selected' : ''} ${n.reachable === false ? 'disabled' : ''}>${esc(n.name)} · ${esc(n.url.replace(/^https?:\/\//, ''))}${n.primary ? ` (${tr('common.primary')})` : ''}${n.reachable === false ? ` – ${tr('status.down')}` : ''}</option>`).join('');
   const nodeField = `<label class="field"><span>${tr('op.send-to-node')}</span><select name="node">${nodeOptions}</select></label>`;
 
+  // While an operation is being sent, the form may be redrawn (the lists refresh): its button stays disabled.
   form.innerHTML = `${fields}${nodeField}<div class="op-warning hidden" id="op-pause-warning" role="status"></div>
-    <button class="primary" type="submit">${tr('op.submit')}</button>`;
+    <button class="primary" type="submit" ${state.submitting ? 'disabled' : ''}>${tr('op.submit')}</button>`;
+  // A payment or request chosen before the lists changed and no longer offered is never swapped for another,
+  // which the next click would act on: the select asks to choose again.
+  for (const pick of form.querySelectorAll('select[data-pick]')) {
+    const was = previous[pick.name];
+    if (was && was !== state.actedOn?.[pick.name] && ![...pick.options].some((o) => o.value === was)) {
+      pick.insertAdjacentHTML('afterbegin', `<option value="" disabled>${esc(tr('op.proposal-gone', { id: `#${proposalId(was)}` }))}</option>`);
+      pick.value = '';
+    }
+  }
   // The party select depends on the proposal: fill it before the previous values are put back.
   const proposalSelect = form.querySelector('select[data-proposal]');
   if (proposalSelect && previous.proposal && [...proposalSelect.options].some((o) => o.value === previous.proposal)) {
@@ -884,8 +926,12 @@ $('#op-form').addEventListener('submit', async (e) => {
   const op = $('#op-select').value;
   const params = Object.fromEntries(new FormData(form).entries());
   const out = $('#op-result');
-  const button = form.querySelector('button');
-  button.disabled = true;
+  if (state.submitting) return;
+  state.submitting = true;
+  // What this operation acts on may close (a payment accepted or cancelled): the redraw that follows, before or
+  // after the response, does not ask to choose it again.
+  state.actedOn = params;
+  form.querySelector('button').disabled = true;
   out.className = 'op-result busy';
   out.textContent = tr('op.sending');
   try {
@@ -901,13 +947,18 @@ $('#op-form').addEventListener('submit', async (e) => {
       : `${tr('common.failed', { error: esc(r.message) })}${txLinks}`;
     refreshBalances();
     // Proposals change with their own operations, also one that failed after some of its transactions were
-    // mined (a cancel whose allowance could not be lowered): the lists of the next ones must show it.
-    if ((r.ok || (r.transactions || []).length) && (r.proposal || usesProposals(spec))) refreshProposals();
+    // mined (a cancel whose allowance could not be lowered). The server then sends balances-changed, which
+    // refreshes the lists; without the event stream, refresh them here.
+    if (!state.eventsOpen && (r.ok || (r.transactions || []).length) && (r.proposal || usesProposals(spec))) {
+      refreshProposals();
+    }
   } catch (err) {
     out.className = 'op-result err';
     out.textContent = tr('common.failed', { error: err.message });
   } finally {
-    button.disabled = false;
+    state.submitting = false;
+    const button = $('#op-form button');
+    if (button) button.disabled = false;
   }
 });
 
@@ -1502,8 +1553,8 @@ function connectEvents() {
     // Another tab or user may have proposed, accepted or cancelled: keep the lists shown up to date.
     if (usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) refreshProposals();
   });
-  es.onerror = () => { $('#netdot').className = 'dot down'; };
-  es.onopen = () => loadNetwork();
+  es.onerror = () => { state.eventsOpen = false; $('#netdot').className = 'dot down'; };
+  es.onopen = () => { state.eventsOpen = true; loadNetwork(); };
 }
 
 // ------------------------------------------------------------------ start

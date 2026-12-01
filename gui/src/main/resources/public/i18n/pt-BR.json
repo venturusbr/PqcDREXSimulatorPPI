@@ -215,6 +215,7 @@
   "op.no-party": "Nenhum dos lados é uma conta deste simulador",
   "op.no-paused-token": "Nenhum token está pausado",
   "op.no-pending-payment": "Nenhum pagamento pendente",
+  "op.proposal-gone": "{id} não está mais disponível: escolha de novo",
   "op.no-pending-request": "Nenhum pedido de chave em aberto",
   "op.other-address": "Outro endereço…",
   "op.paused-warning": "Pausado: {tokens}. Esta operação será revertida até que seja retomado.",

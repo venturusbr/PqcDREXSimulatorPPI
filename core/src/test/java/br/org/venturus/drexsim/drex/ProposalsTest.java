@@ -84,4 +84,96 @@ class ProposalsTest {
     assertFalse(p.expiredAt(1_000 + DrexClient.PROPOSAL_LIFETIME_SECONDS - 1));
     assertTrue(p.expiredAt(1_000 + DrexClient.PROPOSAL_LIFETIME_SECONDS));
   }
+
+  @Test
+  void whatAFinishedProposalRaisedIsForgottenButAnExpiredPendingOneIsKept() {
+    Map<BigInteger, BigInteger> raised = new HashMap<>(Map.of(BigInteger.ONE, BigInteger.TEN,
+        BigInteger.TWO, BigInteger.TEN, BigInteger.valueOf(3), BigInteger.TEN, BigInteger.valueOf(4), BigInteger.TEN));
+    DrexClient.forgetFinished(raised, List.of(
+        payment(1, "0xtoken-a", 10, SwapProposal.Status.EXECUTED, 1_000),
+        payment(2, "0xtoken-a", 10, SwapProposal.Status.CANCELLED, 1_000),
+        payment(3, "0xtoken-a", 10, SwapProposal.Status.PENDING, 0))); // expired, but it can still be cancelled
+    assertEquals(java.util.Set.of(BigInteger.valueOf(3), BigInteger.valueOf(4)), raised.keySet());
+  }
+
+  @Test
+  void aLockIsDroppedWhenTheLastUserClosesIt() throws Exception {
+    String payer = "0x1111000000000000000000000000000000000001";
+    int before = DrexClient.allowanceLocks();
+    try (var first = DrexClient.allowanceLock(payer, "0xtoken-a")) {
+      try (var second = DrexClient.allowanceLock(payer.toUpperCase().replace("0X", "0x"), "0xTOKEN-A")) {
+        assertTrue(first == second, "the same payer and token share one lock");
+        assertEquals(before + 1, DrexClient.allowanceLocks());
+      }
+      assertEquals(before + 1, DrexClient.allowanceLocks(), "kept while one still holds it");
+    }
+    assertEquals(before, DrexClient.allowanceLocks(), "dropped once the last one closed it");
+  }
+
+  @Test
+  void threadsArrivingWhileOthersHoldOrWaitShareTheLockAndItIsDroppedAfter() throws Exception {
+    String payer = "0x2222000000000000000000000000000000000002";
+    int threads = 8;
+    int before = DrexClient.allowanceLocks();
+    int[] inside = {0};
+    int[] most = {0};
+    int[] waiting = {0};
+    int[] mostWaiting = {0};
+    var go = new java.util.concurrent.CountDownLatch(1);
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+    List<java.util.concurrent.Future<?>> done = new java.util.ArrayList<>();
+    for (int i = 0; i < threads * 10; i++) {
+      done.add(pool.submit(() -> {
+        go.await();
+        try (var lock = DrexClient.allowanceLock(payer, "0xtoken-a")) {
+          synchronized (inside) {
+            mostWaiting[0] = Math.max(mostWaiting[0], ++waiting[0]);
+          }
+          synchronized (lock) {
+            synchronized (inside) {
+              waiting[0]--;
+              most[0] = Math.max(most[0], ++inside[0]);
+            }
+            Thread.sleep(2); // long enough for the others to arrive and wait
+            synchronized (inside) {
+              inside[0]--;
+            }
+          }
+        }
+        return null;
+      }));
+    }
+    go.countDown();
+    for (var f : done) {
+      f.get();
+    }
+    pool.shutdown();
+    assertTrue(mostWaiting[0] > 1, "threads did wait for the lock together");
+    assertEquals(1, most[0], "never two holders at once");
+    assertEquals(before, DrexClient.allowanceLocks(), "the lock was dropped once the last one closed it");
+  }
+
+  @Test
+  void whatACancelCouldNotTakeBackIsHandedOnToTheNewestPendingPayment() {
+    // P1 (100, expired but pending) raised 100; P2 (150) reused it and raised 50 only. Cancelling P1 lowers
+    // nothing, since P2 still needs 150: its 100 goes to P2, so that cancelling P2 takes back all 150.
+    Map<BigInteger, BigInteger> raised = new HashMap<>(Map.of(BigInteger.TWO, BigInteger.valueOf(50)));
+    SwapProposal p1 = payment(1, "0xtoken-a", 100, SwapProposal.Status.PENDING, 0);
+    SwapProposal p2 = payment(2, "0xtoken-a", 150, SwapProposal.Status.PENDING, 1_000);
+    SwapProposal otherToken = payment(3, "0xtoken-c", 500, SwapProposal.Status.PENDING, 1_000);
+    DrexClient.handOn(raised, BigInteger.valueOf(100), List.of(p1, p2, otherToken), 2_000, p1);
+    assertEquals(BigInteger.valueOf(150), raised.get(BigInteger.TWO));
+    assertEquals(null, raised.get(BigInteger.valueOf(3)), "another token's payment does not need it");
+  }
+
+  @Test
+  void noPaymentIsHandedMoreThanItsAmount() {
+    Map<BigInteger, BigInteger> raised = new HashMap<>();
+    SwapProposal cancelled = payment(1, "0xtoken-a", 300, SwapProposal.Status.PENDING, 1_000);
+    SwapProposal small = payment(2, "0xtoken-a", 40, SwapProposal.Status.PENDING, 1_000);
+    SwapProposal newest = payment(3, "0xtoken-a", 100, SwapProposal.Status.PENDING, 1_000);
+    DrexClient.handOn(raised, BigInteger.valueOf(300), List.of(cancelled, small, newest), 2_000, cancelled);
+    assertEquals(BigInteger.valueOf(100), raised.get(BigInteger.valueOf(3)));
+    assertEquals(BigInteger.valueOf(40), raised.get(BigInteger.TWO));
+  }
 }

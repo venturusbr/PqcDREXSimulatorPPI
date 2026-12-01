@@ -15,9 +15,9 @@ import org.web3j.protocol.core.methods.response.Log;
 
 /**
  * The logs of one event of one contract, from its deployment if known, else from block 0. Nodes limit how many
- * blocks one {@code eth_getLogs} may cover (Besu: 5000 by default), so the chain is read in ranges, halved while
- * the node refuses them and doubled again, up to the first size, after each one it serves. What was read is kept, per chain (its genesis block) and contract, so later reads only
- * cover the new blocks.
+ * blocks one {@code eth_getLogs} may cover (Besu: 5000 by default), so the chain is read in ranges sized between
+ * the largest the node served and the smallest it refused, which close in on its limit. What was read is kept,
+ * per chain (its genesis block) and contract, so later reads only cover the new blocks.
  */
 final class EventLogs {
 
@@ -58,7 +58,7 @@ final class EventLogs {
       EthLog result = web3j.ethGetLogs(filter).send();
       if (result.hasError()) {
         if (range > 1 && result.getError().getMessage().toLowerCase().contains("range")) {
-          range = Math.max(1, range / 2);
+          refused(to - next + 1);
           continue;
         }
         throw new IOException("eth_getLogs failed: " + result.getError().getMessage());
@@ -66,10 +66,45 @@ final class EventLogs {
       for (EthLog.LogResult<?> r : result.getLogs()) {
         logs.add((Log) r.get());
       }
+      // A shorter range at the chain's tip says nothing about the node's limit.
+      if (to - next + 1 == range) {
+        served(range);
+      }
       next = to + 1;
-      // A range is refused for its size or, on some nodes, for how many logs it holds: try a larger one again.
-      range = Math.min(FIRST_RANGE, range * 2);
     }
     return List.copyOf(logs);
+  }
+
+  /** Largest range the node served, and smallest it refused: its limit lies between them. */
+  private long largestServed;
+  private long smallestRefused = Long.MAX_VALUE;
+
+  /**
+   * The node refused {@code size} blocks: the next range is the largest one it served, or half this one, so a
+   * read is retried at most once per size between those two.
+   */
+  void refused(long size) {
+    smallestRefused = Math.min(smallestRefused, size);
+    range = largestServed > 0 && largestServed < size ? largestServed : Math.max(1, size / 2);
+  }
+
+  /**
+   * The node served {@code size} blocks: the next range is twice it, up to {@link #FIRST_RANGE}, while no range
+   * was refused, else halfway to the smallest refused one. Once those two meet, the range stays put.
+   */
+  void served(long size) {
+    largestServed = Math.max(largestServed, size);
+    range = smallestRefused == Long.MAX_VALUE ? Math.min(FIRST_RANGE, size * 2)
+        : Math.max(size, Math.min(FIRST_RANGE, (size + smallestRefused) / 2));
+  }
+
+  /** The size of the next range: for tests. */
+  long range() {
+    return range;
+  }
+
+  /** A reader starting at block {@code fromBlock}, outside the cache: for tests. */
+  static EventLogs startingAt(long fromBlock) {
+    return new EventLogs(fromBlock);
   }
 }
