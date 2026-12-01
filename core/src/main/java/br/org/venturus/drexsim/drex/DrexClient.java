@@ -163,7 +163,15 @@ public final class DrexClient {
             participantName, reserve.name()));
       }
       log.accept("Finishing the setup of Real Tokenizado " + symbol + " at " + t.address());
-      List<TransactionReceipt> receipts = finishSetup(t, bank, discovery, entry);
+      List<TransactionReceipt> receipts = new java.util.ArrayList<>();
+      try {
+        finishSetup(t, bank, discovery, entry, receipts);
+      } catch (Exception e) {
+        if (receipts.isEmpty()) {
+          throw e;
+        }
+        throw new PartlyDone(setupDidNotFinish(symbol, t.address(), e), receipts, e);
+      }
       if (receipts.isEmpty()) {
         throw new IllegalStateException(String.format(
             "Real Tokenizado %s of %s is already deployed and set up at %s, so nothing was sent", symbol,
@@ -195,11 +203,9 @@ public final class DrexClient {
     List<TransactionReceipt> receipts = new java.util.ArrayList<>();
     rt.getTransactionReceipt().ifPresent(receipts::add);
     try {
-      receipts.addAll(finishSetup(token, bank, discovery, entry));
+      finishSetup(token, bank, discovery, entry, receipts);
     } catch (Exception e) {
-      IllegalStateException halfway = new IllegalStateException(setupDidNotFinish(symbol, rt.getContractAddress(), e));
-      halfway.addSuppressed(e);
-      throw halfway;
+      throw new PartlyDone(setupDidNotFinish(symbol, rt.getContractAddress(), e), receipts, e);
     }
     return new DeployedToken(token, receipts);
   }
@@ -213,6 +219,16 @@ public final class DrexClient {
    * the token's address and how to finish its setup.
    */
   static String setupDidNotFinish(String symbol, String address, Throwable e) {
+    return String.format("Real Tokenizado %s was deployed at %s, but its setup did not finish, so run this again with "
+        + "the same values to finish it. Cause: %s", symbol, address, reason(e, "the contract refused a step"));
+  }
+
+  /**
+   * The message of {@code e}'s root cause, for a message of our own that says what was done before it: a
+   * revert is reduced to {@code refused} and its reason, since callers such as the GUI shorten any message
+   * that contains a raw revert, which would drop what was done.
+   */
+  static String reason(Throwable e, String refused) {
     Throwable root = e;
     while (root.getCause() != null && root.getCause() != root) {
       root = root.getCause();
@@ -221,20 +237,19 @@ public final class DrexClient {
     java.util.regex.Matcher revert = REVERT.matcher(cause);
     if (revert.find()) {
       String reason = revert.group(1).trim();
-      cause = "the contract refused a step" + (reason.isEmpty() ? "" : ": " + reason);
+      cause = refused + (reason.isEmpty() ? "" : ": " + reason);
     }
-    return String.format("Real Tokenizado %s was deployed at %s, but its setup did not finish, so run this again with "
-        + "the same values to finish it. Cause: %s", symbol, address, cause);
+    return cause;
   }
 
   /**
    * The steps after a Real Tokenizado is deployed, each sent only if it is not done yet: the swaps may mint
-   * it, its own address is enabled, and AddressDiscovery points its CNPJ8 to it.
+   * it, its own address is enabled, and AddressDiscovery points its CNPJ8 to it. Their receipts are added to
+   * {@code receipts} as they are mined, so that a caller still has them when a later step fails.
    */
-  private List<TransactionReceipt> finishSetup(DrexDeployment.Tokenized token, Account bank, AddressDiscovery discovery,
-      byte[] entry) throws Exception {
+  private void finishSetup(DrexDeployment.Tokenized token, Account bank, AddressDiscovery discovery, byte[] entry,
+      List<TransactionReceipt> receipts) throws Exception {
     RealTokenizado rt = RealTokenizado.load(token.address(), chain.web3j(), chain.managerFor(bank), chain.gasProvider());
-    List<TransactionReceipt> receipts = new java.util.ArrayList<>();
     for (String swap : List.of(deployment.swapOneStep, deployment.swapTwoSteps)) {
       if (!rt.hasRole(MINTER_ROLE, swap).send()) {
         receipts.add(rt.grantRole(MINTER_ROLE, swap).send());
@@ -246,7 +261,6 @@ public final class DrexClient {
     if (!token.address().equalsIgnoreCase(discovery.addressDiscovery(entry).send())) {
       receipts.add(discovery.updateAddress(entry, token.address()).send());
     }
-    return receipts;
   }
 
   /**
@@ -372,25 +386,48 @@ public final class DrexClient {
     checkSwap(payer, payer.address(), payer.name(), from, fromSymbol, realTokenizado(toSymbol, payer), toSymbol, receiver,
         amount);
     BigInteger allowance = from.allowance(payer.address(), deployment.swapOneStep).send();
-    boolean approved = allowance.compareTo(amount) < 0;
-    if (approved) {
-      from.approve(deployment.swapOneStep, amount).send();
+    TransactionReceipt approval = null;
+    if (allowance.compareTo(amount) < 0) {
+      approval = from.approve(deployment.swapOneStep, amount).send();
     }
     try {
       return SwapOneStep.load(deployment.swapOneStep, chain.web3j(), chain.managerFor(payer), chain.gasProvider())
           .executeSwap(token(fromSymbol).address(), token(toSymbol).address(), receiver, amount)
           .send();
     } catch (Exception e) {
-      if (approved && !mayStillBeIncluded(e)) {
-        log.accept("Swap refused: setting the allowance of SwapOneStep back to " + Amounts.format(allowance) + " "
-            + fromSymbol);
-        try {
-          from.approve(deployment.swapOneStep, allowance).send();
-        } catch (Exception undo) {
-          e.addSuppressed(undo);
-        }
+      throw approval == null ? e
+          : undoApproval(e, from, deployment.swapOneStep, "SwapOneStep", fromSymbol, payer.name(), allowance, amount,
+              approval);
+    }
+  }
+
+  /**
+   * After {@code refused} stopped a payment that first raised the allowance of {@code spender} to {@code
+   * approved} (with transaction {@code approval}), sets it back to {@code allowance}, unless the refused
+   * transaction may still be included. Returns the error to throw: {@code refused} itself, or, when setting
+   * the allowance back fails too, a {@link PartlyDone} that says the spender keeps the approval.
+   */
+  private Exception undoApproval(Exception refused, RealTokenizado from, String spender, String spenderName,
+      String symbol, String payerName, BigInteger allowance, BigInteger approved, TransactionReceipt approval) {
+    if (mayStillBeIncluded(refused)) {
+      return refused;
+    }
+    log.accept("Payment refused: setting the allowance of " + spenderName + " back to " + Amounts.format(allowance)
+        + " " + symbol);
+    try {
+      from.approve(spender, allowance).send();
+      return refused;
+    } catch (Exception undo) {
+      List<TransactionReceipt> mined = new java.util.ArrayList<>(List.of(approval));
+      if (refused instanceof TransactionException te) {
+        te.getTransactionReceipt().ifPresent(mined::add);
       }
-      throw e;
+      PartlyDone e = new PartlyDone(String.format(
+          "%s. Setting the allowance of %s back to %s %s failed too, so %s can still burn up to %s %s of %s: %s",
+          reason(refused, "Refused by the contract"), spenderName, Amounts.format(allowance), symbol, spenderName,
+          Amounts.format(approved), symbol, payerName, reason(undo, "the contract refused it")), mined, refused);
+      e.addSuppressed(undo);
+      return e;
     }
   }
 
@@ -449,6 +486,51 @@ public final class DrexClient {
 
   /** How long SwapTwoSteps and KeyDictionary proposals can be accepted: 7 days. */
   public static final long PROPOSAL_LIFETIME_SECONDS = 7L * 24 * 3600;
+
+  /**
+   * How long before a proposal expires it is no longer acted on: the transaction lands in a block after the
+   * latest one, which the check reads, and the contract compares the proposal with that later block's time.
+   * Some block periods, plus the time to sign and send.
+   */
+  static final long EXPIRY_MARGIN_SECONDS = 30;
+
+  /**
+   * Refuses acting on a proposal that expires at {@code expiresAt}, by the chain's clock, or would expire
+   * before a transaction sent now is included. {@code what} names it and the action, as in "payment 3 could be
+   * accepted".
+   */
+  private void checkNotExpired(long expiresAt, String what) throws java.io.IOException {
+    long now = blockTime();
+    String until = java.time.Instant.ofEpochSecond(expiresAt).toString();
+    if (now >= expiresAt) {
+      throw new IllegalStateException("Proposal expired: " + what + " until " + until + ", so nothing was sent");
+    }
+    if (now + EXPIRY_MARGIN_SECONDS >= expiresAt) {
+      throw new IllegalStateException(String.format("Proposal expired: %s until %s, less than %d seconds from now, so "
+          + "it would expire before the transaction is included. Nothing was sent", what, until, EXPIRY_MARGIN_SECONDS));
+    }
+  }
+
+  /**
+   * Updates of a payer's allowance to SwapTwoSteps over one token, by payer and token: proposing reads the
+   * pending total and then approves, so two proposals at once could each approve only their own share.
+   */
+  private static final java.util.Map<String, Object> ALLOWANCE_LOCKS = new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static Object allowanceLock(String payer, String tokenAddress) {
+    return ALLOWANCE_LOCKS.computeIfAbsent(payer.toLowerCase() + "/" + tokenAddress.toLowerCase(), k -> new Object());
+  }
+
+  /**
+   * How much each proposal made here raised its payer's allowance to SwapTwoSteps, at most its amount, per
+   * chain (its genesis block), SwapTwoSteps contract and proposal id. Cancelling takes back only that: the rest
+   * of the allowance may be the payer's own approval, or what SwapTwoSteps got when it minted to the payer.
+   */
+  private static final java.util.Map<String, BigInteger> RAISED_BY = new java.util.concurrent.ConcurrentHashMap<>();
+
+  private String raisedKey(BigInteger id) throws java.io.IOException {
+    return EventLogs.genesis(chain.web3j()) + "/" + deployment.swapTwoSteps.toLowerCase() + "/" + id;
+  }
 
   /** A SwapTwoSteps proposal, as {@code swapProposals(id)} returns it. */
   public record SwapProposal(BigInteger id, String tokenSender, String tokenReceiver, String sender, String receiver,
@@ -545,29 +627,30 @@ public final class DrexClient {
     checkSwap(payer, payer.address(), payer.name(), from, fromSymbol, realTokenizado(toSymbol, payer), toSymbol, receiver,
         amount);
     String fromAddress = token(fromSymbol).address();
-    BigInteger allowance = from.allowance(payer.address(), deployment.swapTwoSteps).send();
-    BigInteger needed = pendingAmount(swapProposals(), blockTime(), payer.address(), fromAddress).add(amount);
-    List<TransactionReceipt> receipts = new java.util.ArrayList<>();
-    boolean approved = allowance.compareTo(needed) < 0;
-    if (approved) {
-      receipts.add(from.approve(deployment.swapTwoSteps, needed).send());
-    }
-    try {
-      TransactionReceipt started = swapTwoSteps(payer)
-          .startSwap(fromAddress, token(toSymbol).address(), receiver, amount).send();
-      receipts.add(started);
-      List<SwapTwoSteps.SwapStartedEventResponse> events = SwapTwoSteps.getSwapStartedEvents(started);
-      return new Proposed(events.isEmpty() ? null : events.get(0).proposalId, receipts);
-    } catch (Exception e) {
-      if (approved && !mayStillBeIncluded(e)) {
-        log.accept("Proposal refused: setting the allowance of SwapTwoSteps back to " + Amounts.format(allowance));
-        try {
-          from.approve(deployment.swapTwoSteps, allowance).send();
-        } catch (Exception undo) {
-          e.addSuppressed(undo);
-        }
+    synchronized (allowanceLock(payer.address(), fromAddress)) {
+      BigInteger allowance = from.allowance(payer.address(), deployment.swapTwoSteps).send();
+      BigInteger needed = pendingAmount(swapProposals(), blockTime(), payer.address(), fromAddress).add(amount);
+      List<TransactionReceipt> receipts = new java.util.ArrayList<>();
+      TransactionReceipt approval = null;
+      if (allowance.compareTo(needed) < 0) {
+        approval = from.approve(deployment.swapTwoSteps, needed).send();
+        receipts.add(approval);
       }
-      throw e;
+      try {
+        TransactionReceipt started = swapTwoSteps(payer)
+            .startSwap(fromAddress, token(toSymbol).address(), receiver, amount).send();
+        receipts.add(started);
+        List<SwapTwoSteps.SwapStartedEventResponse> events = SwapTwoSteps.getSwapStartedEvents(started);
+        BigInteger id = events.isEmpty() ? null : events.get(0).proposalId;
+        if (id != null && approval != null) {
+          RAISED_BY.put(raisedKey(id), needed.subtract(allowance).min(amount));
+        }
+        return new Proposed(id, receipts);
+      } catch (Exception e) {
+        throw approval == null ? e
+            : undoApproval(e, from, deployment.swapTwoSteps, "SwapTwoSteps", fromSymbol, payer.name(), allowance, needed,
+                approval);
+      }
     }
   }
 
@@ -595,29 +678,33 @@ public final class DrexClient {
           "Only the receiver can execute the swap: payment %s goes to %s, not %s, so nothing was sent", id, p.receiver(),
           receiver.address()));
     }
-    if (p.expiredAt(blockTime())) {
-      throw new IllegalStateException(String.format("Proposal expired: payment %s could be accepted until %s, so "
-          + "nothing was sent", id, java.time.Instant.ofEpochSecond(p.expiresAt())));
-    }
+    checkNotExpired(p.expiresAt(), "payment " + id + " could be accepted");
     RealTokenizado from = rtAt(p.tokenSender(), receiver);
     checkSwap(receiver, p.sender(), p.sender(), from, symbolAt(p.tokenSender()), rtAt(p.tokenReceiver(), receiver),
         symbolAt(p.tokenReceiver()), p.receiver(), p.amount());
-    BigInteger allowance = from.allowance(p.sender(), deployment.swapTwoSteps).send();
-    if (allowance.compareTo(p.amount()) < 0) {
-      throw new IllegalStateException(String.format(
-          "ERC20: insufficient allowance: the payer %s lets SwapTwoSteps burn %s %s, and the payment is %s. The payer "
-              + "must approve it again, so nothing was sent", p.sender(), Amounts.format(allowance),
-          symbolAt(p.tokenSender()), Amounts.format(p.amount())));
+    // The payment burns from the payer's allowance, which a proposal of the same payer may be raising.
+    synchronized (allowanceLock(p.sender(), p.tokenSender())) {
+      BigInteger allowance = from.allowance(p.sender(), deployment.swapTwoSteps).send();
+      if (allowance.compareTo(p.amount()) < 0) {
+        throw new IllegalStateException(String.format(
+            "ERC20: insufficient allowance: the payer %s lets SwapTwoSteps burn %s %s, and the payment is %s. The payer "
+                + "must approve it again, so nothing was sent", p.sender(), Amounts.format(allowance),
+            symbolAt(p.tokenSender()), Amounts.format(p.amount())));
+      }
+      TransactionReceipt executed = swapTwoSteps(receiver).executeSwap(id).send();
+      RAISED_BY.remove(raisedKey(id));
+      return executed;
     }
-    return swapTwoSteps(receiver).executeSwap(id).send();
   }
 
   /**
-   * Flow 13, step 2 instead: the payer or the receiver cancels a pending proposal. When the payer cancels, the
-   * share of its allowance to SwapTwoSteps that the payment needed is withdrawn, down to what its other
-   * pending payments still need. The receiver cannot change the payer's allowance, so it stays.
+   * Flow 13, step 2 instead: the payer or the receiver cancels a pending proposal. When the payer cancels, what
+   * proposing it added to the payer's allowance to SwapTwoSteps is withdrawn, down to what its other pending
+   * payments still need. An allowance it did not raise, or one raised by a proposal made in another run of the
+   * simulator, stays. The receiver cannot change the payer's allowance, so it stays too.
    *
    * @return the receipts of the transactions sent, in order
+   * @throws PartlyDone if the payment was cancelled but lowering the allowance failed
    */
   public List<TransactionReceipt> cancelTwoStepPayment(Account by, BigInteger id, String reason) throws Exception {
     log.accept("Cancelling two-step payment " + id + " as " + by.name());
@@ -628,25 +715,29 @@ public final class DrexClient {
           "Only the sender or receiver can cancel the swap: payment %s is from %s to %s, so nothing was sent", id,
           p.sender(), p.receiver()));
     }
-    List<TransactionReceipt> receipts = new java.util.ArrayList<>();
-    receipts.add(swapTwoSteps(by).cancelSwap(id, reason == null ? "" : reason.trim()).send());
-    if (payer) {
+    synchronized (allowanceLock(p.sender(), p.tokenSender())) {
+      List<TransactionReceipt> receipts = new java.util.ArrayList<>();
+      receipts.add(swapTwoSteps(by).cancelSwap(id, reason == null ? "" : reason.trim()).send());
+      BigInteger raised = RAISED_BY.remove(raisedKey(id));
+      if (!payer || raised == null) {
+        return receipts;
+      }
       RealTokenizado from = rtAt(p.tokenSender(), by);
       BigInteger allowance = from.allowance(by.address(), deployment.swapTwoSteps).send();
       BigInteger stillNeeded = pendingAmount(swapProposals(), blockTime(), by.address(), p.tokenSender());
-      BigInteger lowered = allowance.subtract(p.amount()).max(stillNeeded);
+      BigInteger lowered = allowance.subtract(raised).max(stillNeeded);
       if (lowered.compareTo(allowance) < 0) {
         try {
           receipts.add(from.approve(deployment.swapTwoSteps, lowered).send());
         } catch (Exception e) {
-          throw new IllegalStateException(String.format(
+          throw new PartlyDone(String.format(
               "Two-step payment %s was cancelled, but the allowance of SwapTwoSteps over %s stays at %s: lowering it "
                   + "to %s failed: %s", id, symbolAt(p.tokenSender()), Amounts.format(allowance),
-              Amounts.format(lowered), e.getMessage()), e);
+              Amounts.format(lowered), reason(e, "the contract refused it")), receipts, e);
         }
       }
+      return receipts;
     }
-    return receipts;
   }
 
   // ---------------------------------------------------------------- flow 14
@@ -702,10 +793,15 @@ public final class DrexClient {
       BigInteger cpf = null;
       String wallet = null;
       try {
-        String input = web3j.ethGetTransactionByHash(entry.getTransactionHash()).send().getTransaction().orElseThrow().getInput();
-        var args = org.web3j.abi.FunctionReturnDecoder.decode(input.substring(10), REQUEST_KEY_ARGS);
-        cpf = (BigInteger) args.get(1).getValue();
-        wallet = (String) args.get(5).getValue();
+        var tx = web3j.ethGetTransactionByHash(entry.getTransactionHash()).send().getTransaction().orElseThrow();
+        String input = tx.getInput();
+        // Only a direct call to requestKey carries its arguments: a call through another contract does not.
+        if (deployment.keyDictionary.equalsIgnoreCase(tx.getTo()) && input != null
+            && input.toLowerCase().startsWith(REQUEST_KEY_SELECTOR)) {
+          var args = org.web3j.abi.FunctionReturnDecoder.decode(input.substring(10), REQUEST_KEY_ARGS);
+          cpf = (BigInteger) args.get(1).getValue();
+          wallet = (String) args.get(5).getValue();
+        }
       } catch (Exception ignored) {
         // shown without the CPF and the wallet
       }
@@ -733,6 +829,10 @@ public final class DrexClient {
     }
     return List.copyOf(byId.values());
   }
+
+  /** The selector of {@code KeyDictionary.requestKey}, as {@code 0x} and 8 lowercase hex digits. */
+  static final String REQUEST_KEY_SELECTOR =
+      org.web3j.crypto.Hash.sha3String("requestKey(bytes32,uint256,uint256,uint256,uint256,address)").substring(0, 10);
 
   @SuppressWarnings({"unchecked", "rawtypes"})
   private static final List<org.web3j.abi.TypeReference<org.web3j.abi.datatypes.Type>> REQUEST_KEY_ARGS =
@@ -823,10 +923,7 @@ public final class DrexClient {
           "Only owner can authorize key transfer: the key of request %s is registered by %s, not %s, so nothing was sent",
           id, r.owner(), owner.address()));
     }
-    if (r.expiredAt(blockTime())) {
-      throw new IllegalStateException(String.format("Proposal expired: request %s could be authorized until %s, so "
-          + "nothing was sent", id, java.time.Instant.ofEpochSecond(r.expiresAt())));
-    }
+    checkNotExpired(r.expiresAt(), "request " + id + " could be authorized");
     if (!realDigital(owner).verifyAccount(owner.address()).send()) {
       throw new IllegalStateException(String.format(
           "Must be participant: %s is not enabled in Real Digital, so nothing was sent", owner.address()));
@@ -843,7 +940,8 @@ public final class DrexClient {
   /**
    * Refuses, before any transaction, a swap that the contracts would refuse for a reason the payer can see:
    * a paused token, a payer or receiver that is not a client of its token, too little balance once frozen
-   * funds are set aside, or a bank reserve without the Real Digital to move. Messages start like the
+   * funds are set aside, or a payer's bank reserve that is not enabled in Real Digital or lacks the Real
+   * Digital to move. Messages start like the
    * contracts' own. {@code reader} only reads; {@code payer} and {@code receiver} are addresses.
    */
   private void checkSwap(Account reader, String payer, String payerName, RealTokenizado from, String fromSymbol,
@@ -878,6 +976,11 @@ public final class DrexClient {
           Amounts.format(amount)));
     }
     String reserve = from.reserve().send();
+    // The swap moves Real Digital out of the payer's bank reserve, and checkAccess needs the sender enabled.
+    if (!rd.verifyAccount(reserve).send()) {
+      throw new IllegalStateException(String.format(
+          "Sender is not enabled (the reserve of %s's bank, %s, is not enabled in Real Digital)", fromSymbol, reserve));
+    }
     BigInteger reserveAvailable = rd.balanceOf(reserve).send().subtract(rd.frozenBalanceOf(reserve).send());
     if (reserveAvailable.compareTo(amount) < 0) {
       throw new IllegalStateException(String.format(

@@ -305,6 +305,19 @@ public final class FlowSuite {
         drex.startTwoStepPayment(clientX, "BRLA", "BRLB", clientX2.address(), reais(1)));
     expectEquals(BigInteger.ZERO, rt("BRLA", bcb).allowance(clientX.address(), d.swapTwoSteps).send(),
         "allowance after the refused proposals");
+    // Bank A's reserve disabled in Real Digital: the swap could not move Real Digital out of it, so both kinds
+    // of payment are refused before any approval.
+    enableAccount(reserveA).disableAccount().send();
+    BigInteger oneStep = rt("BRLA", bcb).allowance(clientX.address(), d.swapOneStep).send();
+    expectRefused("a two-step payment from a bank whose reserve is disabled", () ->
+        drex.startTwoStepPayment(clientX, "BRLA", "BRLB", clientY.address(), reais(1)));
+    expectRefused("a one-step payment from a bank whose reserve is disabled", () ->
+        drex.payOneStep(clientX, "BRLA", "BRLB", clientY.address(), reais(1)));
+    expectEquals(BigInteger.ZERO, rt("BRLA", bcb).allowance(clientX.address(), d.swapTwoSteps).send(),
+        "SwapTwoSteps allowance after the refused payments");
+    expectEquals(oneStep, rt("BRLA", bcb).allowance(clientX.address(), d.swapOneStep).send(),
+        "SwapOneStep allowance after the refused payments");
+    enableAccount(bankANew).enableAccount(reserveA.address()).send();
 
     BigInteger accepted = drex.startTwoStepPayment(clientX, "BRLA", "BRLB", clientY.address(), reais(700)).proposalId();
     expectEquals(reais(2_500), rt("BRLB", bcb).balanceOf(clientY.address()).send(), "nothing moves at proposal");
@@ -315,12 +328,18 @@ public final class FlowSuite {
     expectEquals(BigInteger.ONE, swapTwo(bcb).swapProposals(accepted).send().component6(), "EXECUTED");
     expectRefused("a payment accepted twice", () -> drex.acceptTwoStepPayment(clientY, accepted));
 
+    // Client X's own approval of 40 covers part of the payment: proposing raises it by 60 only, and
+    // cancelling takes back those 60, not the 100 of the payment.
+    rt("BRLA", clientX).approve(d.swapTwoSteps, reais(40)).send();
     BigInteger cancelled = drex.startTwoStepPayment(clientX, "BRLA", "BRLB", clientY.address(), reais(100)).proposalId();
+    expectEquals(reais(100), rt("BRLA", bcb).allowance(clientX.address(), d.swapTwoSteps).send(),
+        "allowance after the proposal");
     expectRefused("cancelled by neither side", () -> drex.cancelTwoStepPayment(clientX2, cancelled, "not mine"));
     drex.cancelTwoStepPayment(clientX, cancelled, "changed my mind");
     expectEquals(BigInteger.TWO, swapTwo(bcb).swapProposals(cancelled).send().component6(), "CANCELLED");
-    expectEquals(BigInteger.ZERO, rt("BRLA", bcb).allowance(clientX.address(), d.swapTwoSteps).send(),
-        "allowance after the payer cancelled");
+    expectEquals(reais(40), rt("BRLA", bcb).allowance(clientX.address(), d.swapTwoSteps).send(),
+        "allowance after the payer cancelled: its own approval stays");
+    rt("BRLA", clientX).approve(d.swapTwoSteps, BigInteger.ZERO).send();
     expectRefused("a cancelled payment accepted", () -> drex.acceptTwoStepPayment(clientY, cancelled));
     expectEquals(reais(6_300), rt("BRLA", bcb).balanceOf(clientX.address()).send(), "client X after both");
   }

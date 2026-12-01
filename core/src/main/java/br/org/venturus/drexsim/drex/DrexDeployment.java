@@ -1,5 +1,7 @@
 package br.org.venturus.drexsim.drex;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import java.io.IOException;
@@ -12,8 +14,10 @@ import java.util.Optional;
 
 /**
  * Addresses of a deployed Drex network, kept in {@code deployment.json} in the data directory.
- * The same addresses are registered on chain in AddressDiscovery.
+ * The same addresses are registered on chain in AddressDiscovery. Fields this build does not know, written by
+ * a later one, are ignored.
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public final class DrexDeployment {
 
   /** One participant's Real Tokenizado. */
@@ -36,10 +40,10 @@ public final class DrexDeployment {
   public String addressDiscovery;
   public List<Tokenized> realTokenizados = new ArrayList<>();
   /**
-   * Block the contracts were deployed after, when this run deployed them; 0 when read from the file. Only a
-   * hint for reading events, kept out of the file so that older builds can still read it.
+   * Block the contracts were deployed after, so that events are read from it rather than from block 0; 0 when
+   * not known, as in a file written before it was kept, and then left out of the file.
    */
-  @com.fasterxml.jackson.annotation.JsonIgnore
+  @JsonInclude(JsonInclude.Include.NON_DEFAULT)
   public long deployedAt;
 
   public Optional<Tokenized> tokenized(String symbol) {

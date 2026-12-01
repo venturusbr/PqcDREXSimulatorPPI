@@ -684,7 +684,12 @@ async function refreshProposals() {
     state.proposals = { now: 0, swaps: [], keys: [] };
     toast(tr('common.failed', { error: err.message }));
   }
-  if (usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) renderOperationForm();
+  if (!usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) return;
+  // It may come while the user types in the form (another tab's operation): keep the focus where it was.
+  const active = document.activeElement;
+  const focused = active && $('#op-form').contains(active) ? active.name : null;
+  renderOperationForm();
+  if (focused) $('#op-form').elements[focused]?.focus();
 }
 
 /** Time left to act on a proposal, by the chain's clock. */
@@ -887,14 +892,17 @@ $('#op-form').addEventListener('submit', async (e) => {
     const r = await api(`/api/operations/${op}`, { method: 'POST', body: params });
     out.className = `op-result ${r.ok ? 'ok' : 'err'}`;
     const spec = state.operations.find((o) => o.id === op);
+    const txLinks = (r.transactions || [])
+      .map((h) => ` <button class="link" data-details="${esc(h)}" title="${tr('op.show-details')}">${esc(shortAddr(h))}</button>`).join('');
     out.innerHTML = r.ok
-      ? `${esc(spec ? tr('op.done', { op: opLabel(spec) }) : r.message)}${r.signer ? tr('op.result-signed-by', { who: `<b>${esc(r.signer)}</b>` }) : ''}${r.node ? tr('op.result-via', { node: esc(r.node) }) : ''}.${(r.transactions || [])
-        .map((h) => ` <button class="link" data-details="${esc(h)}" title="${tr('op.show-details')}">${esc(shortAddr(h))}</button>`).join('')}${r.proposal
+      ? `${esc(spec ? tr('op.done', { op: opLabel(spec) }) : r.message)}${r.signer ? tr('op.result-signed-by', { who: `<b>${esc(r.signer)}</b>` }) : ''}${r.node ? tr('op.result-via', { node: esc(r.node) }) : ''}.${txLinks}${r.proposal
         ? `<span title="${esc(r.proposal)}">${esc(tr('op.proposal-made', { id: `#${proposalId(r.proposal)}` }))}</span>` : ''}`
-      : tr('common.failed', { error: esc(r.message) });
+      // A failure after some transactions were mined (a cancel whose allowance could not be lowered) shows them.
+      : `${tr('common.failed', { error: esc(r.message) })}${txLinks}`;
     refreshBalances();
-    // Proposals change with their own operations: the lists of the next ones must show it.
-    if (r.ok && (r.proposal || usesProposals(spec))) refreshProposals();
+    // Proposals change with their own operations, also one that failed after some of its transactions were
+    // mined (a cancel whose allowance could not be lowered): the lists of the next ones must show it.
+    if ((r.ok || (r.transactions || []).length) && (r.proposal || usesProposals(spec))) refreshProposals();
   } catch (err) {
     out.className = 'op-result err';
     out.textContent = tr('common.failed', { error: err.message });
@@ -1489,7 +1497,11 @@ function connectEvents() {
   es.addEventListener('job-log', (e) => onJobLog(JSON.parse(e.data)));
   es.addEventListener('accounts', () => loadAccounts().then(refreshBalances));
   es.addEventListener('nodes', () => loadNodes());
-  es.addEventListener('balances-changed', () => { loadDeployment().then(refreshBalances); });
+  es.addEventListener('balances-changed', () => {
+    loadDeployment().then(refreshBalances);
+    // Another tab or user may have proposed, accepted or cancelled: keep the lists shown up to date.
+    if (usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) refreshProposals();
+  });
   es.onerror = () => { $('#netdot').className = 'dot down'; };
   es.onopen = () => loadNetwork();
 }

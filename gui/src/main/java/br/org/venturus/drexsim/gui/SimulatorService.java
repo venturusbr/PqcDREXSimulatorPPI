@@ -12,6 +12,7 @@ import br.org.venturus.drexsim.drex.BalanceService;
 import br.org.venturus.drexsim.drex.DemoSetup;
 import br.org.venturus.drexsim.drex.DrexClient;
 import br.org.venturus.drexsim.drex.DrexDeployment;
+import br.org.venturus.drexsim.drex.PartlyDone;
 import br.org.venturus.drexsim.keystore.Account;
 import br.org.venturus.drexsim.keystore.AccountStore;
 import br.org.venturus.drexsim.scenario.FlowMatrix;
@@ -478,12 +479,21 @@ final class SimulatorService implements AutoCloseable {
         }
         case "deploy-rt" -> {
           signer = account(p, "participant");
+          List<TransactionReceipt> receipts;
           try {
-            drex.deployRealTokenizado(bcb(), signer, account(p, "reserve"), required(p, "name"), required(p, "symbol"),
-                number(p, "cnpj8")).receipts().forEach(r -> hashes.add(r.getTransactionHash()));
-          } finally {
-            deployment.save(dataDir); // also a token whose setup failed halfway, so it can be finished
+            receipts = drex.deployRealTokenizado(bcb(), signer, account(p, "reserve"), required(p, "name"),
+                required(p, "symbol"), number(p, "cnpj8")).receipts();
+          } catch (Exception e) {
+            // Also a token whose setup failed halfway, so that it can be finished; the error stays this one.
+            try {
+              deployment.save(dataDir);
+            } catch (java.io.IOException notSaved) {
+              e.addSuppressed(new NotSaved(dataDir, notSaved));
+            }
+            throw e;
           }
+          deployment.save(dataDir);
+          receipts.forEach(r -> hashes.add(r.getTransactionHash()));
         }
         case "onboard-client" -> {
           signer = tokenAuthority(p.get("token"));
@@ -540,10 +550,28 @@ final class SimulatorService implements AutoCloseable {
       return new OpResult(op, true, spec.label() + " done", signer == null ? null : signer.name(), node.name(), hashes,
           proposal);
     } catch (Exception e) {
-      return new OpResult(op, false, withNames(rootMessage(e)), signer == null ? null : signer.name(), node.name(),
-          hashes, null);
+      if (e instanceof PartlyDone partly) {
+        // Some of its transactions were mined: show them, and let every browser refresh what they changed.
+        partly.receipts().forEach(r -> hashes.add(r.getTransactionHash()));
+        events.send("balances-changed", Map.of("operation", op));
+      }
+      StringBuilder message = new StringBuilder(withNames(rootMessage(e)));
+      for (Throwable also : e.getSuppressed()) {
+        if (also instanceof NotSaved) {
+          message.append(' ').append(also.getMessage());
+        }
+      }
+      return new OpResult(op, false, message.toString(), signer == null ? null : signer.name(), node.name(), hashes,
+          null);
     } finally {
       currentOperation.remove();
+    }
+  }
+
+  /** Saving the deployment after an operation failed, failed too: told after the operation's own error. */
+  private static final class NotSaved extends java.io.IOException {
+    NotSaved(Path dataDir, java.io.IOException cause) {
+      super("Saving " + dataDir.resolve("deployment.json") + " failed too: " + cause.getMessage(), cause);
     }
   }
 

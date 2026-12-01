@@ -16,7 +16,7 @@ import org.web3j.protocol.core.methods.response.Log;
 /**
  * The logs of one event of one contract, from its deployment if known, else from block 0. Nodes limit how many
  * blocks one {@code eth_getLogs} may cover (Besu: 5000 by default), so the chain is read in ranges, halved while
- * the node refuses them. What was read is kept, per chain (its genesis block) and contract, so later reads only
+ * the node refuses them and doubled again, up to the first size, after each one it serves. What was read is kept, per chain (its genesis block) and contract, so later reads only
  * cover the new blocks.
  */
 final class EventLogs {
@@ -67,6 +67,8 @@ final class EventLogs {
         logs.add((Log) r.get());
       }
       next = to + 1;
+      // A range is refused for its size or, on some nodes, for how many logs it holds: try a larger one again.
+      range = Math.min(FIRST_RANGE, range * 2);
     }
     return List.copyOf(logs);
   }
