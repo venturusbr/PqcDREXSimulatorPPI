@@ -683,7 +683,105 @@ function setWallet(form, name, value) {
   if (useOther && value !== OTHER_WALLET) other.value = value;
 }
 
+// ------------------------------------------------------------------ proposals (flows 13 and 14)
+
+/** Field types whose options are pending two-step payments or open key requests. */
+const PROPOSAL_FIELDS = ['swap-proposal', 'key-request'];
+
+const usesProposals = (op) => !!op && op.fields.some((f) => PROPOSAL_FIELDS.includes(f.type));
+
+/** Reads the pending payments and key requests, then redraws the form if the operation shown lists them. */
+async function refreshProposals() {
+  try {
+    state.proposals = await api('/api/proposals');
+  } catch (err) {
+    state.proposals = { now: 0, swaps: [], keys: [] };
+    toast(tr('common.failed', { error: err.message }));
+  }
+  redrawProposals();
+}
+
+/**
+ * Redraws the form with the lists just read, if the operation shown uses them. It may come while the user types
+ * (another tab's operation): the focus and caret stay where they were, and an input method composing text is
+ * not interrupted: the redraw waits until it ends.
+ */
+function redrawProposals() {
+  if (!usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) return;
+  if (state.composing) {
+    state.redrawWhenComposed = true;
+    return;
+  }
+  const form = $('#op-form');
+  const active = document.activeElement;
+  const focused = active && form.contains(active) ? active.name : null;
+  let caret = null;
+  try {
+    if (focused && typeof active.selectionStart === 'number') caret = [active.selectionStart, active.selectionEnd];
+  } catch { /* an input without a caret */ }
+  renderOperationForm();
+  const el = focused ? $('#op-form').elements[focused] : null;
+  if (el instanceof HTMLElement) {
+    el.focus();
+    if (caret && el.setSelectionRange) {
+      try { el.setSelectionRange(...caret); } catch { /* an input without a caret */ }
+    }
+  }
+}
+
+$('#op-form').addEventListener('compositionstart', () => { state.composing = true; });
+$('#op-form').addEventListener('compositionend', () => {
+  state.composing = false;
+  if (state.redrawWhenComposed) {
+    state.redrawWhenComposed = false;
+    redrawProposals();
+  }
+});
+
+/** Time left to act on a proposal, by the chain's clock. */
+function timeLeft(expiresAt) {
+  const left = expiresAt - (state.proposals?.now || 0);
+  if (left <= 0) return tr('op.expired');
+  return tr('op.time-left', { d: Math.floor(left / 86400), h: Math.floor((left % 86400) / 3600) });
+}
+
+const accountName = (name, address) => name || shortAddr(address);
+
+/** A proposal id: SwapTwoSteps numbers them, KeyDictionary hashes them into 78-digit numbers. */
+const proposalId = (id) => (id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id);
+
+/** Pending payments: Accept offers only those that can still be executed, Cancel every pending one. */
+function swapOptionsHtml(op) {
+  if (!state.proposals) return `<option value="" disabled selected>${tr('op.loading')}</option>`;
+  const swaps = state.proposals.swaps.filter((s) => op.id !== 'swap2-accept' || !s.expired);
+  if (!swaps.length) return `<option value="" disabled selected>${tr('op.no-pending-payment')}</option>`;
+  return swaps.map((s) => `<option value="${esc(s.id)}">#${esc(s.id)} · ${esc(accountName(s.payerName, s.payer))} → ${esc(accountName(s.receiverName, s.receiver))} · ${esc(money(s.amount))} ${esc(shortAddr(s.fromToken))} → ${esc(shortAddr(s.toToken))} · ${esc(timeLeft(s.expiresAt))}</option>`).join('');
+}
+
+/** Key requests that can still be authorized. */
+function keyRequestOptionsHtml() {
+  if (!state.proposals) return `<option value="" disabled selected>${tr('op.loading')}</option>`;
+  const keys = state.proposals.keys.filter((k) => !k.expired);
+  if (!keys.length) return `<option value="" disabled selected>${tr('op.no-pending-request')}</option>`;
+  return keys.map((k) => `<option value="${esc(k.id)}">#${esc(proposalId(k.id))} · ${k.cpf ? `CPF ${esc(k.cpf)} · ` : ''}${esc(accountName(k.ownerName, k.owner))} → ${esc(accountName(k.requesterName, k.requester))}${k.wallet ? ` (${esc(accountName(k.walletName, k.wallet))})` : ''} · ${esc(timeLeft(k.expiresAt))}</option>`).join('');
+}
+
+/** Who can cancel the chosen payment: its payer and its receiver, when they are accounts of this simulator. */
+function updateParty(form) {
+  const party = form.querySelector('select[data-party]');
+  if (!party) return;
+  const id = form.querySelector('select[data-proposal]')?.value;
+  const s = state.proposals?.swaps.find((x) => x.id === id);
+  const sides = s ? [s.payerName, s.receiverName].filter(Boolean) : [];
+  const keep = party.value;
+  party.innerHTML = sides.length
+    ? sides.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('')
+    : `<option value="" disabled selected>${tr(s ? 'op.no-party' : 'op.no-pending-payment')}</option>`;
+  if (sides.includes(keep)) party.value = keep;
+}
+
 $('#op-form').addEventListener('change', (e) => {
+  if (e.target.matches('select[data-proposal]')) updateParty(e.currentTarget);
   updatePauseWarning();
   const name = e.target.dataset?.wallet;
   if (name) {
@@ -695,6 +793,7 @@ $('#op-form').addEventListener('change', (e) => {
 $('#op-select').addEventListener('change', () => {
   $('#op-result').classList.add('hidden');
   renderOperationForm();
+  if (usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) refreshProposals();
 });
 
 function tokenSymbols(includeRd) {
@@ -717,12 +816,13 @@ function tokenOptionsHtml(op, f) {
 /**
  * Tokens each operation moves, so it reverts while any of them is paused. "@field" is the token chosen in
  * that field. A swap burns the payer's Real Tokenizado, moves Real Digital between the reserves and mints
- * the receiver's. Onboarding and enabling wallets are not blocked by a pause.
+ * the receiver's; proposing a two-step payment is refused while accepting it would revert. Onboarding and
+ * enabling wallets are not blocked by a pause.
  */
 const PAUSE_BLOCKS = {
   'str-mint': ['BRL'], 'str-burn': ['BRL'], 'rd-transfer': ['BRL'],
   deposit: ['@token'], withdraw: ['@token'], 'rt-transfer': ['@token'],
-  swap: ['@fromToken', '@toToken', 'BRL'],
+  swap: ['@fromToken', '@toToken', 'BRL'], 'swap2-start': ['@fromToken', '@toToken', 'BRL'],
   freeze: ['@token'], unfreeze: ['@token'], 'forced-transfer': ['@token'],
 };
 
@@ -769,6 +869,18 @@ function renderOperationForm() {
       case 'number':
         input = `<input name="${f.name}" required inputmode="numeric">`;
         break;
+      case 'note':
+        input = `<input name="${f.name}" maxlength="200" placeholder="${esc(tr('op.reason-placeholder'))}">`;
+        break;
+      case 'swap-proposal':
+        input = `<select name="${f.name}" required data-proposal data-pick>${swapOptionsHtml(op)}</select>`;
+        break;
+      case 'key-request':
+        input = `<select name="${f.name}" required data-pick>${keyRequestOptionsHtml()}</select>`;
+        break;
+      case 'party':
+        input = `<select name="${f.name}" required data-party></select>`;
+        break;
       default:
         input = `<input name="${f.name}" required>`;
     }
@@ -779,8 +891,24 @@ function renderOperationForm() {
     .map((n) => `<option value="${esc(n.name)}" ${n.primary ? 'selected' : ''} ${n.reachable === false ? 'disabled' : ''}>${esc(n.name)} · ${esc(n.url.replace(/^https?:\/\//, ''))}${n.primary ? ` (${tr('common.primary')})` : ''}${n.reachable === false ? ` – ${tr('status.down')}` : ''}</option>`).join('');
   const nodeField = `<label class="field"><span>${tr('op.send-to-node')}</span><select name="node">${nodeOptions}</select></label>`;
 
+  // While an operation is being sent, the form may be redrawn (the lists refresh): its button stays disabled.
   form.innerHTML = `${fields}${nodeField}<div class="op-warning hidden" id="op-pause-warning" role="status"></div>
-    <button class="primary" type="submit">${tr('op.submit')}</button>`;
+    <button class="primary" type="submit" ${state.submitting ? 'disabled' : ''}>${tr('op.submit')}</button>`;
+  // A payment or request chosen before the lists changed and no longer offered is never swapped for another,
+  // which the next click would act on: the select asks to choose again.
+  for (const pick of form.querySelectorAll('select[data-pick]')) {
+    const was = previous[pick.name];
+    if (was && was !== state.actedOn?.[pick.name] && ![...pick.options].some((o) => o.value === was)) {
+      pick.insertAdjacentHTML('afterbegin', `<option value="" disabled>${esc(tr('op.proposal-gone', { id: `#${proposalId(was)}` }))}</option>`);
+      pick.value = '';
+    }
+  }
+  // The party select depends on the proposal: fill it before the previous values are put back.
+  const proposalSelect = form.querySelector('select[data-proposal]');
+  if (proposalSelect && previous.proposal && [...proposalSelect.options].some((o) => o.value === previous.proposal)) {
+    proposalSelect.value = previous.proposal;
+  }
+  updateParty(form);
   for (const [k, v] of Object.entries(previous)) {
     const wallet = form.querySelector(`select[data-wallet="${k}"]`);
     if (wallet) setWallet(form, k, v);
@@ -799,7 +927,7 @@ function renderOperationForm() {
     if (other) form.elements.to.value = other.name;
   }
   // A payment to another bank goes between two different Real Tokenizados.
-  if (op.id === 'swap' && form.elements.fromToken.value === form.elements.toToken.value) {
+  if ((op.id === 'swap' || op.id === 'swap2-start') && form.elements.fromToken.value === form.elements.toToken.value) {
     const other = tokenSymbols(false).find((s) => s !== form.elements.fromToken.value);
     if (other) form.elements.toToken.value = other;
   }
@@ -812,24 +940,39 @@ $('#op-form').addEventListener('submit', async (e) => {
   const op = $('#op-select').value;
   const params = Object.fromEntries(new FormData(form).entries());
   const out = $('#op-result');
-  const button = form.querySelector('button');
-  button.disabled = true;
+  if (state.submitting) return;
+  state.submitting = true;
+  // What this operation acts on may close (a payment accepted or cancelled): the redraw that follows, before or
+  // after the response, does not ask to choose it again.
+  state.actedOn = params;
+  form.querySelector('button').disabled = true;
   out.className = 'op-result busy';
   out.textContent = tr('op.sending');
   try {
     const r = await api(`/api/operations/${op}`, { method: 'POST', body: params });
     out.className = `op-result ${r.ok ? 'ok' : 'err'}`;
     const spec = state.operations.find((o) => o.id === op);
+    const txLinks = (r.transactions || [])
+      .map((h) => ` <button class="link" data-details="${esc(h)}" title="${tr('op.show-details')}">${esc(shortAddr(h))}</button>`).join('');
     out.innerHTML = r.ok
-      ? `${esc(spec ? tr('op.done', { op: opLabel(spec) }) : r.message)}${r.signer ? tr('op.result-signed-by', { who: `<b>${esc(r.signer)}</b>` }) : ''}${r.node ? tr('op.result-via', { node: esc(r.node) }) : ''}.${(r.transactions || [])
-        .map((h) => ` <button class="link" data-details="${esc(h)}" title="${tr('op.show-details')}">${esc(shortAddr(h))}</button>`).join('')}`
-      : tr('common.failed', { error: esc(r.message) });
+      ? `${esc(spec ? tr('op.done', { op: opLabel(spec) }) : r.message)}${r.signer ? tr('op.result-signed-by', { who: `<b>${esc(r.signer)}</b>` }) : ''}${r.node ? tr('op.result-via', { node: esc(r.node) }) : ''}.${txLinks}${r.proposal
+        ? `<span title="${esc(r.proposal)}">${esc(tr('op.proposal-made', { id: `#${proposalId(r.proposal)}` }))}</span>` : ''}`
+      // A failure after some transactions were mined (a cancel whose allowance could not be lowered) shows them.
+      : `${tr('common.failed', { error: esc(r.message) })}${txLinks}`;
     refreshBalances();
+    // Proposals change with their own operations, also one that failed after some of its transactions were
+    // mined (a cancel whose allowance could not be lowered). The server then sends balances-changed, which
+    // refreshes the lists; without the event stream, refresh them here.
+    if (!state.eventsOpen && (r.ok || (r.transactions || []).length) && (r.proposal || usesProposals(spec))) {
+      refreshProposals();
+    }
   } catch (err) {
     out.className = 'op-result err';
     out.textContent = tr('common.failed', { error: err.message });
   } finally {
-    button.disabled = false;
+    state.submitting = false;
+    const button = $('#op-form button');
+    if (button) button.disabled = false;
   }
 });
 
@@ -1528,9 +1671,13 @@ function connectEvents() {
   es.addEventListener('job-log', (e) => onJobLog(JSON.parse(e.data)));
   es.addEventListener('accounts', () => loadAccounts().then(refreshBalances));
   es.addEventListener('nodes', () => loadNodes());
-  es.addEventListener('balances-changed', () => { loadDeployment().then(refreshBalances); });
-  es.onerror = () => { $('#netdot').className = 'dot down'; };
-  es.onopen = () => loadNetwork();
+  es.addEventListener('balances-changed', () => {
+    loadDeployment().then(refreshBalances);
+    // Another tab or user may have proposed, accepted or cancelled: keep the lists shown up to date.
+    if (usesProposals(state.operations.find((o) => o.id === $('#op-select').value))) refreshProposals();
+  });
+  es.onerror = () => { state.eventsOpen = false; $('#netdot').className = 'dot down'; };
+  es.onopen = () => { state.eventsOpen = true; loadNetwork(); };
 }
 
 // ------------------------------------------------------------------ start

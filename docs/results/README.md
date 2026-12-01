@@ -38,19 +38,19 @@ All numbers come from the runs whose reports are in this directory, made with th
 
 **All 19 flows pass under all 9 signature configurations: 171 of 171.** Each run deploys its own contracts and checks the state each flow must produce, including 12 calls that must be refused (e.g. a swap without allowance, spending a frozen balance, a payer executing its own two-step proposal). The flows cover network setup, onboarding, STR issuance and redemption, inter-bank Real Digital transfers, Real Tokenizado issuance, deposits, withdrawals and transfers, one- and two-step inter-bank swaps, key portability, freezing, forced transfer and redemption, emergency pause and address discovery.
 
-Cost of the whole suite (74 transactions), relative to the classical baseline:
+Cost of the whole suite (80 transactions), relative to the classical baseline:
 
 | Signer | Gas used | vs. baseline | Avg. transaction size |
 |---|---|---|---|
-| SECP256K1 (std) | 14.0 M | – | 751 B |
-| SECP256K1 (flexible) | 14.0 M | +0% | 754 B |
-| SECP256R1 | 14.8 M | +6% | 755 B |
-| FALCON512 | 15.9 M | +13% | 2,246 B |
-| SECP256K1-FALCON512 | 16.2 M | +15% | 2,311 B |
-| MLDSA44 | 18.5 M | +32% | 4,427 B |
-| SECP256K1-MLDSA44 | 18.8 M | +34% | 4,492 B |
-| MLDSA65 | 20.6 M | +47% | 5,956 B |
-| MLDSA87 | 23.3 M | +67% | 7,914 B |
+| SECP256K1 (std) | 14.2 M | – | 707 B |
+| SECP256K1 (flexible) | 14.2 M | +0% | 710 B |
+| SECP256R1 | 15.1 M | +6% | 710 B |
+| FALCON512 | 16.3 M | +14% | 2,202 B |
+| SECP256K1-FALCON512 | 16.6 M | +16% | 2,266 B |
+| MLDSA44 | 19.1 M | +35% | 4,382 B |
+| SECP256K1-MLDSA44 | 19.4 M | +37% | 4,447 B |
+| MLDSA65 | 21.3 M | +50% | 5,911 B |
+| MLDSA87 | 24.3 M | +71% | 7,869 B |
 
 The flexible format itself costs nothing: flexible SECP256K1 uses the same gas as the standard transaction. The overhead comes from the per-DSA base cost the fork charges for verifying and carrying larger signatures and keys. It is fixed per transaction, so it weighs most on the simplest operations: an inter-bank Real Digital transfer costs +105% with MLDSA44 and +214% with MLDSA87, while a contract deployment costs only +14% and +28%.
 
@@ -114,7 +114,7 @@ Two consequences:
 
 1. Drex operations run on the post-quantum platform without changing the contracts, under every algorithm the fork offers, including hybrids that keep ECDSA for compatibility.
 2. Against an adversary that breaks ECDSA, hybrid and pure post-quantum accounts protect funds and privileged roles: every forgery and downgrade attempt failed, while the same attacks emptied a classical deployment. Admin and authority wallets (BCB, participants' reserves) are the first that should move to them.
-3. The cost is mostly gas and bytes. The verification CPU per transaction is not the limit here: gas per transaction grows 13–67% over a whole flow and up to 3× on simple transfers, and transactions grow from about 0.2 KB to 1.7–7.4 KB. With the default 50M block gas limit, sustained throughput falls from about 300 TPS (ECDSA) to 200 TPS (Falcon-512) and 100 TPS (ML-DSA).
+3. The cost is mostly gas and bytes. The verification CPU per transaction is not the limit here: gas per transaction grows 14–71% over a whole flow and up to 3× on simple transfers, and transactions grow from about 0.2 KB to 1.7–7.4 KB. With the default 50M block gas limit, sustained throughput falls from about 300 TPS (ECDSA) to 200 TPS (Falcon-512) and 100 TPS (ML-DSA).
 4. Raising capacity means tuning the block gas limit, block period and consensus timeouts together, on a test bed with validators on separate machines. That is the next step for the scalability evaluation.
 
 ## Limitations

@@ -21,4 +21,13 @@ class RootMessageTest {
         + "AccessControl: account is missing role";
     assertEquals(halfway, SimulatorService.rootMessage(new IllegalStateException(halfway)));
   }
+
+  @Test
+  void aPartlyDoneOperationSaysWhatWasDoneNotOnlyWhatFailed() {
+    // DrexClient.cancelTwoStepPayment, when the payment was cancelled but lowering the allowance failed.
+    String partly = "Two-step payment 3 was cancelled, but the allowance of SwapTwoSteps over BRLA stays at 100,00: "
+        + "lowering it to 0,00 failed: Read timed out";
+    assertEquals(partly, SimulatorService.rootMessage(new br.org.venturus.drexsim.drex.PartlyDone(partly,
+        java.util.List.of(), new java.net.SocketTimeoutException("Read timed out"))));
+  }
 }
